@@ -1,0 +1,19 @@
+KADOSH — carga y reporte de mensajería
+
+Reemplazar en el código fuente del proyecto los dos archivos del ZIP,
+respetando sus rutas app/workspace.tsx y lib/workspace-service.ts.
+Después, compilar y desplegar la app con el procedimiento habitual.
+Este paquete no incluye credenciales ni modifica el esquema de Neon.
+
+- Carga inicial: clientes, facturas y pagos, con datos compactos. Los demás
+  módulos se piden al abrirlos. El detalle completo se pide por ficha.
+- Saldos: se agrupan los pagos una sola vez por documento.
+- Rutas de Mensajería: rango inicial hoy (Guatemala), editable; incluye
+  entregados y pendientes, excluye anulados y devoluciones.
+- Reportes: 50 filas por página; el CSV exporta el rango completo.
+- Facturas: orden descendente por fecha de venta y número de factura.
+
+No se desplegó sobre la app en producción. Es necesario publicar esta versión
+para ver los cambios. Si ya ejecutaste restaurar_fechas_actualizacion.sql,
+los metadatos históricos quedan restaurados y los estados de pago/entrega
+siguen intactos.

@@ -18,9 +18,25 @@ async function context(req:Request,write=false){
  if(write){const origin=req.headers.get('origin');if(!origin||origin!==allowedOrigin(req))throw Error('AUTH:Origen de solicitud no permitido.');}
  const url=new URL(req.url);if(url.searchParams.get('space')==='demo')throw Error('Solo se admiten datos reales.');const space='live';return{db:database,user,tenant:user.tenantId||user.userId,space};
 }
-async function all(db:Store,tenant:string,space:string){return(await db.recordEntry.findMany({where:{tenant,space},orderBy:{updated_at:'desc'}})).map(unpack);}
-function balanced(entries:Entry[]){return entries.map(r=>{
- if(!['invoices','purchases'].includes(r.module))return r;let paid=0n;for(const p of entries)if(p.module==='payments'&&!p.deletedAt&&!p.legacyId&&p.data.status==='Realizado'&&p.data.documentId===r.id){try{paid+=moneyCents(p.data.amount);}catch{}}
+async function all(db:Store,tenant:string,space:string,full=false,requestedModules=''){
+ if(full)return(await db.recordEntry.findMany({where:{tenant,space},orderBy:{updated_at:'desc'}})).map(unpack);
+ // List views and reports do not need the original CSV, XML, or invoice lines.
+ // Removing them in PostgreSQL avoids transferring the large historical payload.
+ const rows=await db.$queryRaw<any[]>`SELECT id, module, code, name,
+   (data::jsonb - 'lines' - 'xml')::text AS data,
+   legacy_id, legacy_module, created_at, updated_at, version, deleted_at
+   FROM records WHERE tenant=${tenant} AND space=${space}
+     AND (${requestedModules}='' OR module=ANY(string_to_array(${requestedModules}, ',')))
+   ORDER BY updated_at DESC`;
+ return rows.map(unpack);
+}
+function balanced(entries:Entry[]){
+ const paidByDocument=new Map<string,bigint>();
+ for(const p of entries)if(p.module==='payments'&&!p.deletedAt&&!p.legacyId&&p.data.status==='Realizado'&&p.data.documentId){
+  try{const id=String(p.data.documentId);paidByDocument.set(id,(paidByDocument.get(id)||0n)+moneyCents(p.data.amount));}catch{}
+ }
+ return entries.map(r=>{
+ if(!['invoices','purchases'].includes(r.module))return r;const paid=paidByDocument.get(r.id)||0n;
  try{const base=moneyCents(r.legacyId?r.data.openingBalance:r.data.total);return{...r,data:{...r.data,balance:decimal(base-paid),newPayments:decimal(paid),paymentStatus:base-paid<=0n?'Completado':base-paid<moneyCents(r.data.total)?'Parcial':'Pendiente'}};}catch{return{...r,data:{...r.data,balance:null,reconciliationError:true}};}
  });}
 function log(db:Store,c:any,id:string|null,action:string,before:any,after:any){return db.audit.create({data:{id:uuid(),tenant:c.tenant,space:c.space,record_id:id,actor:c.user.displayName,action,before:before?JSON.stringify(before):null,after:after?JSON.stringify(after):null,created_at:now()}});}
@@ -36,8 +52,8 @@ async function nextCode(db:PrismaClient,c:any,module:Module){
 async function GET(req:Request){try{
  const c=await context(req),{db,tenant,space}=c;const url=new URL(req.url),id=url.searchParams.get('record');
  if(url.searchParams.get('file')){if(!bucket)throw Error('Almacenamiento no configurado.');const a=await db.attachment.findFirst({where:{id:url.searchParams.get('file')!,tenant,space}});if(!a)return json({error:'Archivo no encontrado'},404);const o=await bucket.get(a.object_key);if(!o)return json({error:'Contenido no encontrado'},404);return new Response(new Uint8Array(o.body),{headers:{'Content-Type':'application/octet-stream','Content-Disposition':`attachment; filename*=UTF-8''${encodeURIComponent(a.name)}`,'X-Content-Type-Options':'nosniff','Cache-Control':'private, no-store'}});}
- if(id){const found=await db.recordEntry.findFirst({where:{id,tenant,space},select:{id:true}});if(!found)return json({error:'Registro no encontrado'},404);const [events,comments,files]=await Promise.all([db.audit.findMany({where:{record_id:id,tenant,space},orderBy:{created_at:'desc'},take:100,select:{actor:true,action:true,before:true,after:true,created_at:true}}),db.comment.findMany({where:{record_id:id,tenant,space},orderBy:{created_at:'desc'}}),db.attachment.findMany({where:{record_id:id,tenant,space},select:{id:true,name:true,mime:true,size:true,hash:true,created_at:true}})]);return json({events,comments,files});}
- const [entries,prefs,batches]=await Promise.all([all(db,tenant,space),db.preference.findUnique({where:{key:`${tenant}:${space}:settings`}}),db.migrationBatch.findMany({where:{tenant,space},orderBy:{created_at:'desc'}})]);return json({entries:balanced(entries),settings:prefs?JSON.parse(prefs.value):{},batches,user:{name:c.user.displayName,email:c.user.email,role:c.user.role||'admin'},space});
+ if(id){const found=await db.recordEntry.findFirst({where:{id,tenant,space}});if(!found)return json({error:'Registro no encontrado'},404);const [events,comments,files]=await Promise.all([db.audit.findMany({where:{record_id:id,tenant,space},orderBy:{created_at:'desc'},take:100,select:{actor:true,action:true,before:true,after:true,created_at:true}}),db.comment.findMany({where:{record_id:id,tenant,space}}),db.attachment.findMany({where:{record_id:id,tenant,space},select:{id:true,name:true,mime:true,size:true,hash:true,created_at:true}})]);return json({entry:unpack(found),events,comments,files});}
+ const [entries,prefs,batches]=await Promise.all([all(db,tenant,space,url.searchParams.get('full')==='1',url.searchParams.get('modules')||''),db.preference.findUnique({where:{key:`${tenant}:${space}:settings`}}),db.migrationBatch.findMany({where:{tenant,space},orderBy:{created_at:'desc'}})]);return json({entries:balanced(entries),settings:prefs?JSON.parse(prefs.value):{},batches,user:{name:c.user.displayName,email:c.user.email,role:c.user.role||'admin'},space});
 }catch(e:any){return failure(e);}}
 async function POST(req:Request){try{
  const c=await context(req,true),{db,tenant,space}=c;
